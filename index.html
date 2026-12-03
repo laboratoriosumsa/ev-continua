@@ -453,9 +453,32 @@
 
     let isSaving = false;
     let savePayload = null;
+    let isSavingBackground = false;
+    let pendingSaveAfterCurrent = false;
+    let closeSaveTriggered = false;
+
+    let hasEverEnteredFullscreen = false;
+    let isExamGracePeriod = false;
+    let examGraceTimeout = null;
+    let lastWarningTimestamp = 0;
 
     let isMicActivating = false;
     let micActivatingTimeout = null;
+
+    function activarGraciaInicioExamen(duracionMs = 3500) {
+      isExamGracePeriod = true;
+      if (examGraceTimeout) clearTimeout(examGraceTimeout);
+      examGraceTimeout = setTimeout(() => {
+        isExamGracePeriod = false;
+      }, duracionMs);
+    }
+
+    function cancelarTemporizadorFuga() {
+      if (tabTimeout) {
+        clearTimeout(tabTimeout);
+        tabTimeout = null;
+      }
+    }
 
     function activarInmunidadMicrofono(duracionMs = 20000) {
       isMicActivating = true;
@@ -844,6 +867,9 @@
       btnEntrarExamen.disabled = true;
       btnEntrarExamen.innerText = "Cargando examen...";
 
+      // Solicitar pantalla completa inmediatamente aprovechando el gesto directo del clic
+      solicitarPantallaCompleta();
+
       try {
         const response = await fetch(`${SCRIPT_URL}?action=getQuestions&registro=${encodeURIComponent(currentRegistro)}&examen=${encodeURIComponent(selectedExam)}`);
         const responseData = await response.json();
@@ -861,7 +887,13 @@
         initialTotalSeconds = totalSeconds;
         totalQuestionsNum.innerText = questions.length;
         
-        solicitarPantallaCompleta();
+        if (!document.fullscreenElement) {
+          solicitarPantallaCompleta();
+        }
+        hasEverEnteredFullscreen = !!document.fullscreenElement;
+        closeSaveTriggered = false;
+        activarGraciaInicioExamen(3500);
+
         transitionScreen(screenInstructions, screenQuiz);
         
         headerTitle.innerText = `EVALUACIÓN: ${selectedExam}`;
@@ -1252,6 +1284,7 @@
       } catch (e) {}
 
       if (currentQuestionIndex + 1 < questions.length) {
+        guardarProgresoEnTiempoReal();
         cargarPregunta(currentQuestionIndex + 1);
       } else {
         finalizarPrueba("Completado");
@@ -1308,11 +1341,157 @@
       } catch (e) {}
 
       if (currentQuestionIndex + 1 < questions.length) {
+        guardarProgresoEnTiempoReal();
         cargarPregunta(currentQuestionIndex + 1);
       } else {
         finalizarPrueba("Completado");
       }
     });
+
+    // ==========================================
+    // GUARDADO EN TIEMPO REAL PREGUNTA POR PREGUNTA
+    // ==========================================
+    function construirPayloadProgreso(estadoStr = "En progreso", esParcialFlag = true, respuestasLista = null, detalleExtra = "") {
+      const listaBase = respuestasLista || studentAnswers;
+      const respuestasLimpias = listaBase.map(a => {
+        if (esParcialFlag) {
+          return {
+            id: a.id,
+            pregunta: a.pregunta,
+            respuestaTexto: a.respuestaTexto || ""
+          };
+        }
+        return { ...a };
+      });
+
+      const advStr = warningHistory.length > 0
+        ? warningHistory.join(" | ") + (detalleExtra ? ` | ${detalleExtra}` : "")
+        : (detalleExtra || "Ninguna");
+
+      return {
+        registro: currentRegistro,
+        examen: selectedExam,
+        estado: estadoStr,
+        esParcial: esParcialFlag,
+        tiempo_empleado: Math.max(0, initialTotalSeconds - totalSeconds),
+        advertencias: advStr,
+        respuestas: respuestasLimpias
+      };
+    }
+
+    async function guardarProgresoEnTiempoReal() {
+      if (!examStarted || examFinished || !currentRegistro || !selectedExam) return;
+
+      const partialPayload = construirPayloadProgreso("En progreso", true);
+
+      // Respaldo instantáneo en localStorage tras cada pregunta respondida
+      try {
+        localStorage.setItem("EXAM_PENDIENTE_" + currentRegistro + "_" + selectedExam, JSON.stringify(partialPayload));
+      } catch (e) {}
+
+      if (!navigator.onLine) return;
+
+      if (isSavingBackground) {
+        pendingSaveAfterCurrent = true;
+        return;
+      }
+
+      isSavingBackground = true;
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+        const res = await fetch(SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: JSON.stringify(partialPayload),
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+
+        const resData = await res.json();
+        if (resData && resData.success) {
+          console.log(`Avance guardado en tiempo real (${partialPayload.respuestas.length}/${questions.length}).`);
+        }
+      } catch (err) {
+        console.warn("Guardado parcial en segundo plano omitido por red:", err);
+      } finally {
+        isSavingBackground = false;
+        if (pendingSaveAfterCurrent && !examFinished) {
+          pendingSaveAfterCurrent = false;
+          guardarProgresoEnTiempoReal();
+        }
+      }
+    }
+
+    function autoGuardarPorCierreVentana() {
+      if (!examStarted || examFinished || isSaving || closeSaveTriggered) return;
+      if (!currentRegistro || !selectedExam) return;
+      closeSaveTriggered = true;
+
+      // Capturar la respuesta de la pregunta actual y completar las no alcanzadas
+      capturarRespuestaActual();
+      const respuestasCierre = studentAnswers.map(a => ({ ...a }));
+      questions.forEach(q => {
+        const yaRespondida = respuestasCierre.some(a => a.id === q.id);
+        if (!yaRespondida) {
+          respuestasCierre.push({
+            id: q.id,
+            pregunta: q.pregunta,
+            respuestaTexto: ""
+          });
+        }
+      });
+
+      const payloadCierre = construirPayloadProgreso(
+        "Finalizado por cierre",
+        false,
+        respuestasCierre,
+        "CIERRE DE NAVEGADOR / SALIDA DEL EXAMEN"
+      );
+
+      // Respaldar en localStorage por si el cierre ocurrió sin señal
+      try {
+        localStorage.setItem("EXAM_PENDIENTE_" + currentRegistro + "_" + selectedExam, JSON.stringify(payloadCierre));
+      } catch (e) {}
+
+      // Preparar copia ligera (< 60 KB) para garantizar envío mediante sendBeacon / keepalive
+      let payloadStr = JSON.stringify(payloadCierre);
+      if (payloadStr.length > 58000) {
+        const payloadLigero = {
+          ...payloadCierre,
+          respuestas: payloadCierre.respuestas.map(r => {
+            if (r.esAudio && r.audioData) {
+              return { id: r.id, pregunta: r.pregunta, respuestaTexto: r.respuestaTexto || "[Audio grabado]" };
+            }
+            return r;
+          })
+        };
+        payloadStr = JSON.stringify(payloadLigero);
+      }
+
+      let beaconSent = false;
+      try {
+        if (navigator.sendBeacon) {
+          const blob = new Blob([payloadStr], { type: "text/plain" });
+          beaconSent = navigator.sendBeacon(SCRIPT_URL, blob);
+        }
+      } catch (eB) {}
+
+      if (!beaconSent) {
+        try {
+          fetch(SCRIPT_URL, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain" },
+            body: payloadStr,
+            keepalive: true
+          }).catch(() => {});
+        } catch (eF) {}
+      }
+    }
+
+    window.addEventListener("pagehide", autoGuardarPorCierreVentana);
+    window.addEventListener("beforeunload", autoGuardarPorCierreVentana);
 
     // ==========================================
     // TEMPORIZADOR DEL EXAMEN
@@ -1348,23 +1527,21 @@
     // SISTEMA ANTI-TRAMPA CON REGLA DE 5 SEGUNDOS
     // ==========================================
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        if (isMicActivating) return;
+      if (document.visibilityState === "visible") {
+        // Cancelar el temporizador de fuga al volver a la pestaña (vital en navegadores móviles donde focus no siempre dispara)
+        cancelarTemporizadorFuga();
+      } else if (document.visibilityState === "hidden") {
+        if (isMicActivating || isExamGracePeriod) return;
         handleIntegrityThreat({ type: "visibilitychange" });
       }
     });
     window.addEventListener("blur", () => {
-      if (isMicActivating) return;
+      if (isMicActivating || isExamGracePeriod) return;
       handleIntegrityThreat({ type: "blur" });
     });
 
     function handleIntegrityThreat(e) {
-      if (!examStarted || examFinished || isWarningActive) return;
-
-      // Si el micrófono se está activando o solicitando permisos al sistema operativo, ignorar completamente
-      if (isMicActivating) {
-        return;
-      }
+      if (!examStarted || examFinished || isWarningActive || isMicActivating || isExamGracePeriod) return;
 
       // Si es un evento blur (pérdida de foco):
       if (e && e.type === "blur") {
@@ -1380,8 +1557,17 @@
         }
       }
 
+      // Reiniciar cualquier temporizador anterior para evitar temporizadores huérfanos
+      cancelarTemporizadorFuga();
+
       // Iniciar temporizador de 5 segundos para anulación automática
       tabTimeout = setTimeout(() => {
+        if (!examStarted || examFinished) return;
+        // Si el estudiante ya regresó y está viendo activamente la pestaña, no anular
+        if (document.visibilityState === "visible" && document.hasFocus()) {
+          cancelarTemporizadorFuga();
+          return;
+        }
         finalizarPrueba("Anulado por fraude", "Salida de pantalla por más de 5 segundos");
       }, 5000);
 
@@ -1399,24 +1585,34 @@
 
     // Al regresar / enfocar
     window.addEventListener("focus", () => {
-      if (tabTimeout) {
-        clearTimeout(tabTimeout);
-        tabTimeout = null;
-      }
+      cancelarTemporizadorFuga();
     });
     document.addEventListener("fullscreenchange", () => {
-      if (isMicActivating) return;
-      // Solo advertir si el navegador permitió entrar a pantalla completa inicialmente
-      if (examStarted && !examFinished && !document.fullscreenElement) {
-        // Si el navegador no soporta pantalla completa en el iframe, no lanzamos advertencia.
-        if (document.fullscreenEnabled) {
-          lanzarAdvertencia("Salida del modo pantalla completa");
-        }
+      if (document.fullscreenElement) {
+        hasEverEnteredFullscreen = true;
+        return;
+      }
+      if (isMicActivating || isExamGracePeriod || isWarningActive) return;
+
+      // Ignorar si el alumno está escribiendo en un campo de texto (el teclado móvil suele sacar de pantalla completa)
+      const activeTag = document.activeElement ? document.activeElement.tagName : "";
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA") {
+        return;
+      }
+
+      // Solo advertir si el navegador EFECTIVAMENTE logró entrar a pantalla completa inicialmente
+      if (examStarted && !examFinished && hasEverEnteredFullscreen) {
+        lanzarAdvertencia("Salida del modo pantalla completa");
       }
     });
 
     function lanzarAdvertencia(motivo) {
-      if (examFinished || !examStarted) return;
+      if (examFinished || !examStarted || isWarningActive || isExamGracePeriod) return;
+
+      // Enfriamiento de 1.5s para evitar que un mismo evento del sistema (blur + fullscreenchange) cuente doble
+      const now = Date.now();
+      if (now - lastWarningTimestamp < 1500) return;
+      lastWarningTimestamp = now;
       
       warningCount++;
       warningDisplayCount.innerText = warningCount;
@@ -1425,6 +1621,7 @@
       warningHistory.push(`[${timestamp}] ${motivo}`);
       
       if (warningCount > maxWarningsAllowed) {
+        cancelarTemporizadorFuga();
         finalizarPrueba("Anulado por fraude", motivo);
         return;
       }
@@ -1436,12 +1633,14 @@
     }
 
     btnReanudar.addEventListener("click", () => {
+      // Cancelar de inmediato cualquier cuenta regresiva de 5s pendiente al regresar el estudiante
+      cancelarTemporizadorFuga();
       solicitarPantallaCompleta();
       warningOverlay.classList.add("hidden");
       
       setTimeout(() => {
         isWarningActive = false;
-      }, 1000);
+      }, 1500);
     });
 
     // ==========================================
@@ -1532,9 +1731,12 @@
     // GUARDADO Y RESULTADOS DINÁMICOS
     // ==========================================
     async function finalizarPrueba(motivoFin, detalleAnulacion = "") {
+      if (examFinished) return;
       examFinished = true;
+      pendingSaveAfterCurrent = false;
       clearInterval(timerInterval);
-      if (tabTimeout) clearTimeout(tabTimeout);
+      cancelarTemporizadorFuga();
+      if (examGraceTimeout) clearTimeout(examGraceTimeout);
       if (offlineInterval) clearInterval(offlineInterval);
       if (networkAlertBanner) networkAlertBanner.classList.add("hidden");
       
@@ -1580,6 +1782,7 @@
         registro: currentRegistro,
         examen: selectedExam,
         estado: (motivoFin === "Anulado por fraude" || (motivoFin === "Tiempo Agotado" && warningCount > maxWarningsAllowed)) ? "Anulado" : "Pendiente",
+        esParcial: false,
         tiempo_empleado: initialTotalSeconds - totalSeconds,
         advertencias: advFinal,
         respuestas: studentAnswers
@@ -1870,28 +2073,47 @@
     function sincronizarExamenesPendientes() {
       try {
         if (!navigator.onLine) return;
+
+        // Si el estudiante está activamente rindiendo en este momento, sincronizar su progreso sin cerrar el examen
+        if (examStarted && !examFinished) {
+          guardarProgresoEnTiempoReal();
+          return;
+        }
+
+        const keys = [];
         for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && key.startsWith("EXAM_PENDIENTE_")) {
-            const rawData = localStorage.getItem(key);
-            if (rawData) {
-              const pendingData = JSON.parse(rawData);
-              if (pendingData && pendingData.registro) {
-                console.log("Sincronizando examen respaldado offline en segundo plano...", key);
-                fetch(SCRIPT_URL, {
-                  method: "POST",
-                  headers: { "Content-Type": "text/plain" },
-                  body: JSON.stringify(pendingData)
-                }).then(res => res.json()).then(resData => {
-                  if (resData && resData.success) {
-                    console.log("Examen offline sincronizado exitosamente:", key);
-                    localStorage.removeItem(key);
-                  }
-                }).catch(e => console.warn("Reintento de sincronización offline falló:", e));
+          const k = localStorage.key(i);
+          if (k && k.startsWith("EXAM_PENDIENTE_")) keys.push(k);
+        }
+
+        keys.forEach(key => {
+          const rawData = localStorage.getItem(key);
+          if (!rawData) return;
+          const pendingData = JSON.parse(rawData);
+          if (pendingData && pendingData.registro) {
+            // Si quedó un respaldo parcial de una sesión cerrada/apagada bruscamente, cerrarlo de forma definitiva
+            if (pendingData.esParcial === true) {
+              pendingData.esParcial = false;
+              pendingData.estado = "Finalizado por cierre";
+              const advPrev = pendingData.advertencias && pendingData.advertencias !== "Ninguna" ? pendingData.advertencias + " | " : "";
+              if (!advPrev.includes("CIERRE DE NAVEGADOR")) {
+                pendingData.advertencias = advPrev + "CIERRE DE NAVEGADOR / SALIDA DEL EXAMEN";
               }
             }
+
+            console.log("Sincronizando examen respaldado offline en segundo plano...", key);
+            fetch(SCRIPT_URL, {
+              method: "POST",
+              headers: { "Content-Type": "text/plain" },
+              body: JSON.stringify(pendingData)
+            }).then(res => res.json()).then(resData => {
+              if (resData && (resData.success || resData.alreadyExists)) {
+                console.log("Examen offline sincronizado exitosamente:", key);
+                localStorage.removeItem(key);
+              }
+            }).catch(e => console.warn("Reintento de sincronización offline falló:", e));
           }
-        }
+        });
       } catch (e) {
         console.warn("Error al revisar exámenes offline pendientes:", e);
       }
